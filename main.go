@@ -95,9 +95,11 @@ func (a *app) checkTally() {
 	wg.Wait()
 }
 
-// handleSubmission moderates, then auto-broadcasts or DMs the admin.
+// handleSubmission auto-broadcasts a clean submission, or DMs the admin with
+// the reasons it needs review.
 func (a *app) handleSubmission(sid, text string, files []file) {
-	if text != "" && moderate(text) == verdictClean {
+	reasons := review(text, files, a.st.getSettings())
+	if len(reasons) == 0 {
 		if err := a.broadcast(text, files); err != nil {
 			log.Printf("auto-broadcast failed, will retry: %v", err)
 			return
@@ -107,9 +109,15 @@ func (a *app) handleSubmission(sid, text string, files []file) {
 		return
 	}
 
-	dm := "📩 <b>New confession (files only):</b>"
+	flags := make([]string, len(reasons))
+	for i, r := range reasons {
+		flags[i] = "<b>" + html.EscapeString(r) + "</b>"
+	}
+	dm := strings.Join(flags, "\n") + "\n\n📩 <b>Confession:</b>"
 	if text != "" {
-		dm = "📩 <b>New confession:</b>\n\n" + html.EscapeString(text)
+		dm += "\n\n" + html.EscapeString(text)
+	} else {
+		dm += " (files only)"
 	}
 	if len(files) > 0 {
 		var names []string
@@ -136,7 +144,7 @@ func (a *app) handleSubmission(sid, text string, files []file) {
 	}
 	a.st.markProcessed(sid)
 	a.st.savePendingEntry(sid, text, files)
-	log.Printf("notified admin: %s", preview(text))
+	log.Printf("notified admin (%s): %s", strings.Join(reasons, "; "), preview(text))
 }
 
 func (a *app) handleUpdate(u tgUpdate) {
@@ -160,13 +168,24 @@ func (a *app) handleUpdate(u tgUpdate) {
 			a.tally.deleteAll()
 			a.st.resetAll()
 			a.bot.sendMessage(chat, "✅ All cleared — tracker, pending, and Tally.", "", nil)
+		case "/settings":
+			if chat != a.cfg.adminID {
+				a.bot.sendMessage(chat, "⛔ Admin only.", "", nil)
+				return
+			}
+			text, kb := settingsView(a.st.getSettings())
+			a.bot.sendMessage(chat, text, "HTML", kb)
 		}
 	}
 }
 
 func (a *app) handleButton(u tgUpdate) {
 	cb := u.Callback
-	a.bot.answerCallback(cb.ID)
+	if strings.HasPrefix(cb.Data, "set:") {
+		a.handleSettingsButton(u)
+		return
+	}
+	a.bot.answerCallback(cb.ID, "", false)
 	if cb.Message == nil {
 		return
 	}
@@ -179,13 +198,13 @@ func (a *app) handleButton(u tgUpdate) {
 
 	p, ok := a.st.getPending(sid)
 	if !ok {
-		a.bot.editMessage(chat, msgID, "⚠️ Submission no longer available.", "")
+		a.bot.editMessage(chat, msgID, "⚠️ Submission no longer available.", "", nil)
 		return
 	}
 	label := "❌ <b>Rejected</b>"
 	if action == "ok" {
 		if err := a.broadcast(p.Text, p.Files); err != nil {
-			a.bot.editMessage(chat, msgID, "❌ Failed to send to channel: "+err.Error(), "")
+			a.bot.editMessage(chat, msgID, "❌ Failed to send to channel: "+err.Error(), "", nil)
 			return
 		}
 		label = "✅ <b>Approved &amp; sent</b>"
@@ -196,8 +215,31 @@ func (a *app) handleButton(u tgUpdate) {
 	if p.Text != "" {
 		label += ":\n\n" + html.EscapeString(p.Text)
 	}
-	a.bot.editMessage(chat, msgID, label, "HTML")
+	a.bot.editMessage(chat, msgID, label, "HTML", nil)
 	a.st.removePending(sid)
+}
+
+// handleSettingsButton toggles a feature from the /settings message.
+func (a *app) handleSettingsButton(u tgUpdate) {
+	cb := u.Callback
+	if cb.Message == nil || fmt.Sprint(cb.Message.Chat.ID) != a.cfg.adminID {
+		a.bot.answerCallback(cb.ID, "⛔ Admin only.", true)
+		return
+	}
+	key := strings.TrimPrefix(cb.Data, "set:")
+	on, ok := a.st.toggleSetting(key)
+	if !ok {
+		a.bot.answerCallback(cb.ID, "Unknown setting.", false)
+		return
+	}
+	state := "OFF"
+	if on {
+		state = "ON"
+	}
+	a.bot.answerCallback(cb.ID, featureName(key)+": "+state, false)
+	log.Printf("setting %s -> %s", key, state)
+	text, kb := settingsView(a.st.getSettings())
+	a.bot.editMessage(cb.Message.Chat.ID, cb.Message.MessageID, text, "HTML", kb)
 }
 
 func (a *app) dailyReset() {

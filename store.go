@@ -19,13 +19,14 @@ type pendingEntry struct {
 	Files []file `json:"files"`
 }
 
-// store keeps processed submission IDs and pending reviews in memory and
-// writes them through to JSON files atomically.
+// store keeps processed submission IDs, pending reviews and feature settings
+// in memory and writes them through to JSON files atomically.
 type store struct {
 	mu        sync.Mutex
 	dir       string
 	processed map[string]struct{}
 	pending   map[string]pendingEntry
+	settings  map[string]bool
 }
 
 func newStore(dir string) *store {
@@ -33,6 +34,7 @@ func newStore(dir string) *store {
 		dir:       dir,
 		processed: map[string]struct{}{},
 		pending:   map[string]pendingEntry{},
+		settings:  defaultSettings(),
 	}
 	os.MkdirAll(dir, 0o755)
 	var ids []string
@@ -44,6 +46,14 @@ func newStore(dir string) *store {
 	readJSON(filepath.Join(dir, "pending.json"), &s.pending)
 	if s.pending == nil {
 		s.pending = map[string]pendingEntry{}
+	}
+	// Only known keys are taken from disk; missing ones keep their default.
+	var stored map[string]bool
+	readJSON(filepath.Join(dir, "settings.json"), &stored)
+	for k := range s.settings {
+		if v, ok := stored[k]; ok {
+			s.settings[k] = v
+		}
 	}
 	return s
 }
@@ -128,4 +138,28 @@ func (s *store) resetAll() {
 	s.pending = map[string]pendingEntry{}
 	s.saveProcessed()
 	s.savePending()
+}
+
+// getSettings returns a copy of the current feature settings.
+func (s *store) getSettings() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]bool, len(s.settings))
+	for k, v := range s.settings {
+		out[k] = v
+	}
+	return out
+}
+
+// toggleSetting flips a feature and returns its new value; ok is false for an
+// unknown key. Settings survive resetAll.
+func (s *store) toggleSetting(key string) (on, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.settings[key]; !ok {
+		return false, false
+	}
+	s.settings[key] = !s.settings[key]
+	writeJSON(filepath.Join(s.dir, "settings.json"), s.settings)
+	return s.settings[key], true
 }

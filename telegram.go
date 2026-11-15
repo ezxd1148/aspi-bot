@@ -105,17 +105,27 @@ func (b *bot) sendMessage(chat, text, parseMode string, markup any) (int, error)
 	return m.MessageID, nil
 }
 
-func (b *bot) editMessage(chat int64, msgID int, text, parseMode string) error {
+func (b *bot) editMessage(chat int64, msgID int, text, parseMode string, markup any) error {
 	p := map[string]any{"chat_id": chat, "message_id": msgID, "text": text}
 	if parseMode != "" {
 		p["parse_mode"] = parseMode
+	}
+	if markup != nil {
+		p["reply_markup"] = markup
 	}
 	_, err := b.api("editMessageText", p)
 	return err
 }
 
-func (b *bot) answerCallback(id string) {
-	b.api("answerCallbackQuery", map[string]any{"callback_query_id": id})
+// answerCallback acknowledges a button tap; text, if set, pops up a toast
+// (or an alert box when alert is true).
+func (b *bot) answerCallback(id, text string, alert bool) {
+	p := map[string]any{"callback_query_id": id}
+	if text != "" {
+		p["text"] = text
+		p["show_alert"] = alert
+	}
+	b.api("answerCallbackQuery", p)
 }
 
 func splitFiles(files []file) (images, docs []file) {
