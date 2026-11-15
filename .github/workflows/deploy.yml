@@ -1,0 +1,95 @@
+name: Build & deploy
+
+# Change the branch here if the bot moves to main.
+on:
+  push:
+    branches: [go-rewrite]
+    paths:
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "prompt/**"
+      - "!prompt/EDGE_CASES.md"
+      - "deploy/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch: # "Run workflow" button in the Actions tab
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false # never kill a deploy halfway
+
+permissions:
+  contents: read
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VPS_ARCH: ${{ vars.VPS_ARCH || 'amd64' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/home/ubuntu/aspi-bot' }}
+      SERVICE: ${{ vars.SERVICE_NAME || 'aspi-bot' }}
+      HEALTH_PORT: ${{ vars.HEALTH_PORT || '8080' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Format, vet, test
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not gofmt'd: $unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test ./...
+
+      - name: Build
+        run: CGO_ENABLED=0 GOOS=linux GOARCH="$VPS_ARCH" go build -trimpath -ldflags="-s -w" -o aspi-bot .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aspi-bot-linux-${{ env.VPS_ARCH }}-${{ github.sha }}
+          path: aspi-bot
+          retention-days: 14
+
+      - name: Check deploy secrets
+        id: cfg
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          if [ -n "$HOST" ] && [ -n "$KEY" ] && [ -n "$KNOWN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::VPS_HOST / VPS_SSH_KEY / VPS_KNOWN_HOSTS not set — built and tested only, not deployed"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy to VPS
+        if: steps.cfg.outputs.ok == 'true'
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          SSH_USER: ${{ secrets.VPS_USER || 'ubuntu' }}
+          SSH_PORT: ${{ secrets.VPS_PORT || '22' }}
+          KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+          opts=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20)
+
+          scp "${opts[@]}" -P "$SSH_PORT" aspi-bot "$SSH_USER@$HOST:$DEPLOY_PATH/aspi-bot.new"
+          ssh "${opts[@]}" -p "$SSH_PORT" "$SSH_USER@$HOST" \
+            "DEPLOY_PATH=$(printf %q "$DEPLOY_PATH") SERVICE=$(printf %q "$SERVICE") HEALTH_PORT=$(printf %q "$HEALTH_PORT") bash -s" \
+            < deploy/remote.sh
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

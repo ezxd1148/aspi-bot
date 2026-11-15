@@ -77,3 +77,69 @@ journalctl -u aspi-bot -f
 ```
 
 The service runs from `WorkingDirectory`, so `.env` and `data/` live next to the binary. Memory is capped at 96 MB by `MemoryMax` in `aspi-bot.service`; the bot also sets a 64 MB Go heap limit itself.
+
+## Automatic deploy (GitHub Actions)
+
+Every push to `go-rewrite` that touches Go code, `prompt/` or `deploy/` runs `.github/workflows/deploy.yml`:
+
+1. `gofmt` check, `go vet`, `go test` — a failure stops here, nothing is deployed.
+2. Builds the static binary for the VPS (also kept as a downloadable artifact for 14 days).
+3. Uploads it to the VPS as `aspi-bot.new` and runs `deploy/remote.sh` there, which swaps it in, restarts the service and waits for the health check.
+4. If the new binary doesn't come up (or crashes within ~10 s), it **automatically rolls back** to the previous binary and the workflow goes red.
+
+So to change a prompt: edit `prompt/SYSTEM_PROMPT.md` on github.com (pencil icon), commit to `go-rewrite`, and watch the **Actions** tab. No ssh, no local build. README-only or `EDGE_CASES.md` changes don't trigger a deploy. You can also redeploy by hand from **Actions → Build & deploy → Run workflow**.
+
+### One-time setup
+
+The VPS must already run the bot once the manual way (binary, `.env` and `aspi-bot.service` in place — see **Deploying** above). Its SSH port must be reachable from the internet, since GitHub's runners don't have fixed IPs.
+
+**1. Create a deploy key** (on your PC, used only by GitHub):
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/aspi-deploy -N "" -C "aspi-bot github deploy"
+ssh-copy-id -i ~/.ssh/aspi-deploy.pub ubuntu@YOUR_VPS_IP
+```
+
+**2. Let that user restart the service without a password** — and nothing else (on the VPS):
+
+```bash
+command -v systemctl   # use this path below if it isn't /usr/bin/systemctl
+echo 'ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart aspi-bot' | sudo tee /etc/sudoers.d/aspi-bot-deploy
+sudo chmod 440 /etc/sudoers.d/aspi-bot-deploy
+sudo visudo -cf /etc/sudoers.d/aspi-bot-deploy   # must print "parsed OK"
+```
+
+Install `curl` on the VPS if it isn't there (`sudo apt install curl`); without it the deploy only checks that the service is running, not the health endpoint.
+
+**3. Add the repository secrets** (GitHub → Settings → Secrets and variables → Actions, or with `gh`):
+
+```bash
+gh secret set VPS_HOST --body "YOUR_VPS_IP"
+gh secret set VPS_SSH_KEY < ~/.ssh/aspi-deploy
+ssh-keyscan -p 22 YOUR_VPS_IP 2>/dev/null | gh secret set VPS_KNOWN_HOSTS
+```
+
+`VPS_KNOWN_HOSTS` pins the server's identity so the workflow can't be tricked into deploying somewhere else. Check that the fingerprint matches what the VPS reports (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VPS vs. `ssh-keyscan YOUR_VPS_IP | ssh-keygen -lf -` locally).
+
+Optional secrets: `VPS_USER` (default `ubuntu`), `VPS_PORT` (default `22`).
+
+Optional variables (same page, **Variables** tab, or `gh variable set NAME --body VALUE`):
+
+| Variable | Default | When to change |
+| --- | --- | --- |
+| `VPS_ARCH` | `amd64` | `arm64` if `uname -m` on the VPS says `aarch64` |
+| `DEPLOY_PATH` | `/home/ubuntu/aspi-bot` | Bot lives elsewhere |
+| `SERVICE_NAME` | `aspi-bot` | Different systemd unit name (update the sudoers line too) |
+| `HEALTH_PORT` | `8080` | You set `PORT` in `.env` |
+
+Until the three required secrets exist, pushes still build and test but skip the deploy step (with a warning).
+
+### Manual rollback
+
+`deploy/remote.sh` keeps the previous binary as `aspi-bot.prev`:
+
+```bash
+cd /home/ubuntu/aspi-bot && cp aspi-bot.prev aspi-bot && sudo systemctl restart aspi-bot
+```
+
+Or download an older build from the run's artifacts in the Actions tab.
