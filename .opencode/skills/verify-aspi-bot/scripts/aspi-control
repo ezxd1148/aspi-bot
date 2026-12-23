@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Control helper for the verify-aspi-bot verification skill.
+
+Starts an isolated aspi-bot instance against mock Tally/Telegram/AI APIs,
+drives it through those APIs, records evidence, and tears it down.
+"""
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO = SCRIPT_DIR.parents[3]
+MOCK_SCRIPT = SCRIPT_DIR / "mock_apis.py"
+
+
+def scratch_base():
+    if os.environ.get("TMPDIR"):
+        return Path(os.environ["TMPDIR"])
+    return Path("/tmp/opencode") if Path("/tmp/opencode").exists() else Path("/tmp")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def http_json(url, method="GET", payload=None, timeout=5):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_text(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.status, resp.read().decode("utf-8")
+
+
+def current_state_path():
+    return scratch_base() / "aspi-verify-current"
+
+
+def load_state(run_id=None):
+    if run_id:
+        p = scratch_base() / f"aspi-verify-{run_id}" / "state.json"
+    else:
+        cur = current_state_path()
+        if not cur.exists():
+            sys.exit("no active aspi-bot verification run; call `aspi-control start` first")
+        p = Path(cur.read_text().strip()) / "state.json"
+    if not p.exists():
+        sys.exit(f"state not found: {p}")
+    return json.loads(p.read_text()), p
+
+
+def save_pointer(run_dir):
+    current_state_path().write_text(str(run_dir))
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def generate_certs(cert_dir):
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca.key"
+    ca_crt = cert_dir / "ca.crt"
+    srv_key = cert_dir / "server.key"
+    srv_csr = cert_dir / "server.csr"
+    srv_crt = cert_dir / "server.crt"
+    ext = cert_dir / "san.cnf"
+    hosts = [
+        "api.telegram.org", "api.tally.so", "openrouter.ai",
+        "integrate.api.nvidia.com", "api.deepseek.com",
+        "example.com", "*.example.com",
+    ]
+    ext.write_text(
+        "subjectAltName=" + ",".join("DNS:" + h for h in hosts) + "\n"
+        "extendedKeyUsage=serverAuth\n"
+    )
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "2",
+        "-subj", "/CN=aspi-verify-ca",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([
+        "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(srv_key), "-out", str(srv_csr),
+        "-subj", "/CN=api.telegram.org",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([
+        "openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt),
+        "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_crt),
+        "-days", "2", "-sha256", "-extfile", str(ext),
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ca_crt, srv_crt, srv_key
+
+
+def start(args):
+    run_id = args.run_id or (
+        time.strftime("%Y%m%d-%H%M%S") + "-" + format(random.randint(0, 0xFFFF), "04x")
+    )
+    run_dir = scratch_base() / f"aspi-verify-{run_id}"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    data_dir = run_dir / "data"
+    cert_dir = run_dir / "certs"
+    evidence_dir = REPO / "artifacts" / "verify-aspi-bot" / run_id
+    run_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+    evidence_dir.mkdir(parents=True)
+
+    # Build the binary fresh from the checkout.
+    binary = run_dir / "aspi-bot-verify"
+    build_log = run_dir / "build.log"
+    with open(build_log, "w") as bl:
+        b = subprocess.run(
+            ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(binary), "."],
+            cwd=str(REPO), stdout=bl, stderr=subprocess.STDOUT,
+            env={**os.environ, "CGO_ENABLED": "0"},
+        )
+    if b.returncode != 0:
+        sys.exit(f"go build failed; see {build_log}")
+
+    ca_crt, srv_crt, srv_key = generate_certs(cert_dir)
+    proxy_port = free_port()
+    control_port = free_port()
+    bot_port = free_port()
+
+    mock_log = open(run_dir / "mock.log", "w")
+    mock_proc = subprocess.Popen(
+        [sys.executable, str(MOCK_SCRIPT), str(proxy_port), str(control_port),
+         str(srv_crt), str(srv_key)],
+        stdout=mock_log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    ctl = f"http://127.0.0.1:{control_port}"
+    for _ in range(100):
+        try:
+            if http_json(ctl + "/health")["ok"]:
+                break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        subprocess.run(["kill", str(mock_proc.pid)])
+        sys.exit(f"mock API control server did not start; see {run_dir / 'mock.log'}")
+
+    bot_log = open(run_dir / "aspi-bot.log", "w")
+    env = dict(os.environ)
+    env.update({
+        "DATA_DIR": str(data_dir),
+        "PORT": str(bot_port),
+        "POLL_INTERVAL_SECONDS": "1",
+        "RESET_HOUR": str((time.localtime().tm_hour + 2) % 24),
+        "TALLY_API_KEY": "aspi-verify-tally-key",
+        "TALLY_SIGNING_SECRET": "aspi-verify-signing-secret",
+        "FORM_ID": "aspi-verify-form",
+        "TELEGRAM_BOT_TOKEN": "aspi-verify-bot-token",
+        "TELEGRAM_CHANNEL_ID": "-1001234567890",
+        "ADMIN_CHAT_ID": "42",
+        "OPENROUTER_API_KEY": "aspi-verify-ai-key",
+        "OPENROUTER_VISION_MODEL": "aspi-verify-vision",
+        "NVIDIA_API_KEY": "",
+        "DEEPSEEK_API_KEY": "",
+        "HTTPS_PROXY": f"http://127.0.0.1:{proxy_port}",
+        "HTTP_PROXY": f"http://127.0.0.1:{proxy_port}",
+        "SSL_CERT_FILE": str(ca_crt),
+        "NO_PROXY": "",
+    })
+    bot_proc = subprocess.Popen(
+        [str(binary)], cwd=str(run_dir), env=env,
+        stdout=bot_log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+
+    health_url = f"http://127.0.0.1:{bot_port}/"
+    ready = False
+    for _ in range(100):
+        try:
+            status, body = http_text(health_url, timeout=1)
+            log_text = (run_dir / "aspi-bot.log").read_text(errors="replace")
+            if status == 200 and body == "OK" and "bot running" in log_text:
+                ready = True
+                break
+        except Exception:
+            pass
+        if bot_proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    if not ready:
+        print("aspi-bot failed to become ready; log tail:", file=sys.stderr)
+        print((run_dir / "aspi-bot.log").read_text(errors="replace")[-2000:], file=sys.stderr)
+        stop_procs(bot_proc.pid, mock_proc.pid)
+        sys.exit(1)
+
+    state = {
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "repo": str(REPO),
+        "data_dir": str(data_dir),
+        "evidence_dir": str(evidence_dir),
+        "bot_pid": bot_proc.pid,
+        "mock_pid": mock_proc.pid,
+        "bot_port": bot_port,
+        "proxy_port": proxy_port,
+        "control_port": control_port,
+        "bot_log": str(run_dir / "aspi-bot.log"),
+        "mock_log": str(run_dir / "mock.log"),
+        "health_url": health_url,
+        "control_url": ctl,
+        "admin_chat": "42",
+        "channel_chat": "-1001234567890",
+        "form_id": "aspi-verify-form",
+    }
+    (run_dir / "state.json").write_text(json.dumps(state, indent=2))
+    save_pointer(run_dir)
+    print(json.dumps(state, indent=2))
+
+
+def doctor(args):
+    state, _ = load_state(args.run_id)
+    checks = []
+    checks.append(("mock process alive", pid_alive(state["mock_pid"])))
+    checks.append(("bot process alive", pid_alive(state["bot_pid"])))
+    try:
+        checks.append(("mock control healthy", http_json(state["control_url"] + "/health")["ok"]))
+    except Exception:
+        checks.append(("mock control healthy", False))
+    try:
+        status, body = http_text(state["health_url"])
+        checks.append(("bot health endpoint OK", status == 200 and body == "OK"))
+    except Exception:
+        checks.append(("bot health endpoint OK", False))
+    checks.append(("disposable data dir exists", Path(state["data_dir"]).is_dir()))
+    checks.append(("evidence dir exists", Path(state["evidence_dir"]).is_dir()))
+    ok = True
+    for name, passed in checks:
+        print(f"{'PASS' if passed else 'FAIL'}  {name}")
+        ok = ok and passed
+    print(f"instance={state['run_id']} bot_port={state['bot_port']} "
+          f"health={state['health_url']} data={state['data_dir']}")
+    sys.exit(0 if ok else 1)
+
+
+def stop_procs(bot_pid, mock_pid):
+    for pid in (bot_pid, mock_pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 5
+    while time.time() < deadline and any(pid_alive(p) for p in (bot_pid, mock_pid)):
+        time.sleep(0.1)
+    for pid in (bot_pid, mock_pid):
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def stop(args):
+    state, sp = load_state(args.run_id)
+    stop_procs(state["bot_pid"], state["mock_pid"])
+    evidence = Path(state["evidence_dir"])
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "state.json").write_text(json.dumps(state, indent=2))
+    run_dir = Path(state["run_dir"])
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    cur = current_state_path()
+    if cur.exists() and cur.read_text().strip() == str(run_dir):
+        cur.unlink()
+    print(f"stopped instance {state['run_id']}; evidence preserved at {evidence}")
+
+
+def calls(args):
+    state, _ = load_state(args.run_id)
+    url = state["control_url"] + "/calls"
+    if args.method:
+        url += "?method=" + args.method
+    data = http_json(url)
+    print(json.dumps(data["calls"], indent=2 if args.pretty else None))
+
+
+def add_submission(args):
+    state, _ = load_state(args.run_id)
+    sid = args.id or ("sub-" + format(random.randint(0, 0xFFFFFF), "06x"))
+    payload = {"id": sid, "responses": [{"answer": args.text}]}
+    http_json(state["control_url"] + "/tally/submissions", "POST", payload)
+    print(sid)
+
+
+def send_webhook(args):
+    state, _ = load_state(args.run_id)
+    sid = args.id or ("wh-" + format(random.randint(0, 0xFFFFFF), "06x"))
+    fields = []
+    if args.text:
+        fields.append({"type": "TEXTAREA", "value": args.text})
+    if args.photo:
+        fields.append({"type": "FILE_UPLOAD", "value": [{
+            "name": "p.png", "url": args.photo, "mimeType": "image/png",
+        }]})
+    payload = {
+        "eventId": "evt-" + sid,
+        "eventType": "FORM_RESPONSE",
+        "data": {
+            "responseId": sid,
+            "submissionId": sid,
+            "formId": state["form_id"],
+            "fields": fields,
+        },
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if args.bad_signature:
+        sig = "invalid"
+    else:
+        sig = base64.b64encode(hmac.new(
+            b"aspi-verify-signing-secret", raw, hashlib.sha256).digest()
+        ).decode("ascii")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{state['bot_port']}/webhook/tally",
+        data=raw,
+        headers={"Content-Type": "application/json", "Tally-Signature": sig},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            status, body = resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read().decode("utf-8", "replace")
+    print(f"{sid} {status} {body.strip()}")
+
+
+def send_message(args):
+    state, _ = load_state(args.run_id)
+    payload = {
+        "message": {"text": args.text, "chat": {"id": int(args.chat or state["admin_chat"])}}
+    }
+    print(json.dumps(http_json(state["control_url"] + "/telegram/update", "POST", payload)))
+
+
+def send_callback(args):
+    state, _ = load_state(args.run_id)
+    payload = {
+        "callback_query": {
+            "id": "cb-" + format(random.randint(0, 0xFFFFFF), "06x"),
+            "data": args.data,
+            "message": {
+                "message_id": int(args.message_id),
+                "chat": {"id": int(args.chat or state["admin_chat"])},
+            },
+        }
+    }
+    print(json.dumps(http_json(state["control_url"] + "/telegram/update", "POST", payload)))
+
+
+def set_ai(args):
+    state, _ = load_state(args.run_id)
+    print(json.dumps(http_json(state["control_url"] + "/ai/mode", "POST", {"reply": args.reply})))
+
+
+def wait_call(args):
+    state, _ = load_state(args.run_id)
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        data = http_json(state["control_url"] + "/calls")
+        for call in data["calls"]:
+            if call["method"] != args.method:
+                continue
+            params = call.get("params") or {}
+            if args.chat and str(params.get("chat_id", "")) != str(args.chat):
+                continue
+            if args.contains and args.contains not in json.dumps(params):
+                continue
+            print(json.dumps(call, indent=2))
+            return
+        time.sleep(0.2)
+    sys.exit(f"timed out waiting for {args.method} call")
+
+
+def show_state(args):
+    state, _ = load_state(args.run_id)
+    print(json.dumps(state, indent=2))
+
+
+def evidence(args):
+    state, _ = load_state(args.run_id)
+    print(state["evidence_dir"])
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="aspi-control")
+    ap.add_argument("--run-id", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("start"); p.set_defaults(fn=start)
+    p.add_argument("--run-id", default=argparse.SUPPRESS)
+    p = sub.add_parser("doctor"); p.set_defaults(fn=doctor)
+    p = sub.add_parser("stop"); p.set_defaults(fn=stop)
+    p = sub.add_parser("state"); p.set_defaults(fn=show_state)
+    p = sub.add_parser("evidence"); p.set_defaults(fn=evidence)
+    p = sub.add_parser("calls"); p.set_defaults(fn=calls)
+    p.add_argument("--method"); p.add_argument("--pretty", action="store_true")
+    p = sub.add_parser("add-submission"); p.set_defaults(fn=add_submission)
+    p.add_argument("--text", required=True); p.add_argument("--id")
+    p = sub.add_parser("webhook"); p.set_defaults(fn=send_webhook)
+    p.add_argument("--text", default=""); p.add_argument("--id")
+    p.add_argument("--photo"); p.add_argument("--bad-signature", action="store_true")
+    p = sub.add_parser("send-message"); p.set_defaults(fn=send_message)
+    p.add_argument("--text", required=True); p.add_argument("--chat")
+    p = sub.add_parser("callback"); p.set_defaults(fn=send_callback)
+    p.add_argument("--data", required=True); p.add_argument("--message-id", required=True)
+    p.add_argument("--chat")
+    p = sub.add_parser("set-ai"); p.set_defaults(fn=set_ai)
+    p.add_argument("--reply", default="CLEAN")
+    p = sub.add_parser("wait-call"); p.set_defaults(fn=wait_call)
+    p.add_argument("--method", default="sendMessage"); p.add_argument("--chat")
+    p.add_argument("--contains"); p.add_argument("--timeout", type=float, default=30)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
